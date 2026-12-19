@@ -21,6 +21,7 @@
 #include "activities/reader/EpubReaderUtils.h"
 #include "activities/reader/ReadingSessionJournal.h"
 #include "activities/reader/StatsUploadPayload.h"
+#include "storyteller/StorytellerSessions.h"
 #include "sync/BookSyncFile.h"
 #include "sync/PreparedProgress.h"
 
@@ -155,6 +156,9 @@ StatsUploadClient::Result ReadingSyncUpload::globalStats(GlobalStatsStep* failed
   using Result = StatsUploadClient::Result;
   if (failedStep) *failedStep = GlobalStatsStep::None;
   if (!SETTINGS.shouldTrackReadingStats()) return Result::Skipped;
+  // Storyteller keeps sessions, not counters: send the session outbox there.
+  if (!relay && KOREADER_STORE.isStoryteller())
+    return globalOutcome(StorytellerSessions::upload(), GlobalStatsStep::Sessions, failedStep);
   // Existing fixed 1536-byte upload buffer stays off the small task stack.
   auto payload = makeUniqueNoThrow<char[]>(StatsUploadPayload::CAPACITY);
   char deviceId[32];
@@ -252,7 +256,8 @@ bool ReadingSyncUpload::loadBookStats(const std::string& path, BookReadingStats&
 }
 
 bool ReadingSyncUpload::canSyncReadingStats() {
-  return KOREADER_STORE.hasCredentials() && KOREADER_STORE.getServerSupport() == SyncServerSupport::SUPPORTED &&
+  return KOREADER_STORE.hasCredentials() &&
+         (KOREADER_STORE.isStoryteller() || KOREADER_STORE.getServerSupport() == SyncServerSupport::SUPPORTED) &&
          KOREADER_STORE.getSyncStats() && SETTINGS.shouldTrackReadingStats();
 }
 
@@ -264,6 +269,8 @@ StatsUploadClient::Result ReadingSyncUpload::stats(const std::string& path, cons
                                                    StatsUploadClient::Relay* relay) {
   StatsUploadClient::lastHttpCode = 0;
   using Result = StatsUploadClient::Result;
+  // Storyteller has no per-book counters; the session outbox carries the time.
+  if (!relay && KOREADER_STORE.isStoryteller()) return Result::Skipped;
   BookReadingStats book;
   if (!loadBookStats(path, book)) return Result::Skipped;
   auto payload = makeUniqueNoThrow<char[]>(StatsUploadPayload::CAPACITY);
@@ -295,8 +302,7 @@ ReadingSyncUpload::ExtrasResult ReadingSyncUpload::extras(const std::string& pat
 
 namespace {
 const char* unavailableLabel(const bool clippings) {
-  const bool unsupported = clippings ? KOREADER_STORE.clippingsUnsupported()
-                                     : KOREADER_STORE.getServerSupport() == SyncServerSupport::UNSUPPORTED;
+  const bool unsupported = clippings ? KOREADER_STORE.clippingsUnsupported() : KOREADER_STORE.statsUnsupported();
   if (unsupported) return tr(STR_NOT_SUPPORTED);
   const bool enabled = clippings ? KOREADER_STORE.getSyncClippings() : KOREADER_STORE.getSyncStats();
   return enabled ? nullptr : tr(STR_OFF);

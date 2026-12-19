@@ -62,13 +62,11 @@ constexpr StrId SERVER_TYPES[] = {StrId::STR_CROSSPOINT, StrId::STR_KOSYNC_SERVE
 static_assert(sizeof(SERVER_TYPES) / sizeof(SERVER_TYPES[0]) == KOREADER_SERVER_TYPE_COUNT);
 constexpr fui::ActionId ACTION_ROW = 1;
 
-bool serverLacksExtensions() { return KOREADER_STORE.getServerSupport() == SyncServerSupport::UNSUPPORTED; }
-
 bool isExtensionRow(const int row) { return row == ROW_INCLUDE_STATS || row == ROW_INCLUDE_CLIPPINGS; }
 
-// Storyteller takes clippings (not stats) through its own annotation API.
+// Storyteller takes clippings and reading sessions through its own APIs.
 bool rowUnsupported(const int row) {
-  return row == ROW_INCLUDE_CLIPPINGS ? KOREADER_STORE.clippingsUnsupported() : serverLacksExtensions();
+  return row == ROW_INCLUDE_CLIPPINGS ? KOREADER_STORE.clippingsUnsupported() : KOREADER_STORE.statsUnsupported();
 }
 }  // namespace
 

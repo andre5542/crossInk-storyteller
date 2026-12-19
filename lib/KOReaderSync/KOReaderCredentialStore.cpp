@@ -260,7 +260,13 @@ void KOReaderCredentialStore::setServerSupport(const SyncServerSupport support) 
 
 bool KOReaderCredentialStore::getSyncStats() const {
   ensureLoaded();
-  return syncStats && getServerSupport() != SyncServerSupport::UNSUPPORTED;
+  return syncStats && !statsUnsupported();
+}
+
+bool KOReaderCredentialStore::statsUnsupported() const {
+  ensureLoaded();
+  // Storyteller takes reading sessions through its own stats API (StorytellerSessions).
+  return serverType != KOReaderServerType::STORYTELLER && getServerSupport() == SyncServerSupport::UNSUPPORTED;
 }
 
 bool KOReaderCredentialStore::getSyncClippings() const {
