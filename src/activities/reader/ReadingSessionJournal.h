@@ -34,6 +34,10 @@ struct PassSummary {
 // uploadPending with a three-way answer per record. Returns uploadPending's
 // result: false when anything was retained, the pass stopped or storage failed.
 bool visitPending(Visitor visitor, void* context, PassSummary* summary = nullptr);
+// Removes one record (and any interrupted-write copies) after the server
+// acknowledged it outside a visit, for callers that send records in batches.
+// True when nothing of it is left.
+bool remove(const char* id);
 bool save(const Record& record);
 
 class Session {

@@ -9,6 +9,8 @@
 #include <StorytellerSync.h>
 #include <SyncLog.h>
 
+#include <strings.h>
+
 #include <cstdio>
 #include <cstring>
 
@@ -18,12 +20,20 @@ namespace StorytellerSessions {
 namespace {
 constexpr const char* TAG = "StorytellerStats";
 constexpr const char* RESPONSE_PATH = "/.crosspoint/storyteller_stats.tmp";
-// One session in, one result out.
-constexpr size_t MAX_PUT_RESPONSE = 1024;
 constexpr size_t MAX_CAPABILITIES_RESPONSE = 4096;
-// A session's JSON is about 350 bytes; the body buffer lives on the heap for
-// the length of one upload so the sync task's small stack is left alone.
-constexpr size_t BODY_CAPACITY = 640;
+// Sessions per request. Each request costs the reader a TLS handshake, so a
+// backlog (every session read since stats tracking began) goes in batches
+// rather than one request per session. A session's JSON is about 350 bytes;
+// the body and the batch live on the heap for one upload, and request() copies
+// the body once more, so the batch stays small for the C3 under TLS.
+constexpr size_t BATCH = 8;
+constexpr size_t ITEM_CAPACITY = 400;
+constexpr size_t BODY_CAPACITY = BATCH * ITEM_CAPACITY + 32;
+// One result per session sent, each about 80 bytes.
+constexpr size_t MAX_PUT_RESPONSE = 2048;
+// Books looked up in the download map during one upload. Sessions come from
+// a few books, and each lookup reads the whole map from the card.
+constexpr size_t BOOK_CACHE = 8;
 
 enum class Support : uint8_t { Unknown, Yes, No };
 // Asked once per boot; a sync always runs in a fresh network boot.
@@ -113,78 +123,151 @@ Result checkSupport() {
   return support == Support::Yes ? Result::Ok : Result::Unsupported;
 }
 
+using Record = ReadingSessionJournal::Record;
 using Visit = ReadingSessionJournal::Visit;
 
-// Why a pass stopped, for sync.log (fixed words only, no server text).
-enum class Stop : uint8_t { None, BookLookup, Body, Request, Answer, Status };
+// Why an upload stopped, for sync.log (fixed words only, no server text).
+enum class Stop : uint8_t { None, BookLookup, Body, Request, Answer, Status, Remove };
 
-struct UploadContext {
-  char* body;
-  char deviceId[64];
-  Result result = Result::Ok;
-  Stop stop = Stop::None;
-  uint32_t dropped = 0;
+struct Book {
+  char document[33] = {};
+  char uuid[37] = {};
+  char format[StorytellerSync::DOWNLOAD_FORMAT_LEN] = {};
+  bool found = false;
 };
 
-Visit stopWith(UploadContext& ctx, const Result result, const Stop why) {
-  ctx.result = result;
-  ctx.stop = why;
-  return Visit::Stop;
+struct Pending {
+  Record record;
+  char uuid[37] = {};      // record.id written as a UUID
+  char bookUuid[37] = {};  // copied: the book cache may reuse its slot
+  bool readaloud = false;
+};
+
+struct UploadContext {
+  Book books[BOOK_CACHE];
+  size_t bookCount = 0;
+  size_t nextBook = 0;
+  Pending* batch = nullptr;  // BATCH entries
+  size_t queued = 0;
+  Result result = Result::Ok;
+  Stop stop = Stop::None;
+  uint32_t sent = 0;
+  uint32_t dropped = 0;
+  uint32_t requests = 0;
+};
+
+// The Storyteller book behind a document, from the download map, remembered
+// for the rest of the upload. Null when the lookup failed (ctx says why).
+const Book* lookUp(UploadContext& ctx, const char* document) {
+  for (size_t i = 0; i < ctx.bookCount; ++i)
+    if (strcmp(ctx.books[i].document, document) == 0) return &ctx.books[i];
+  Book fresh;
+  snprintf(fresh.document, sizeof(fresh.document), "%s", document);
+  // No title search: the journal keeps no title. A book from Storyteller
+  // gets its hash in the map at its first progress or clippings sync.
+  const auto found = StorytellerSync::findBook(document, std::string{}, std::string{}, fresh.uuid, fresh.format);
+  if (found != KOReaderSyncClient::OK && found != KOReaderSyncClient::BOOK_NOT_FOUND) {
+    ctx.result = resultFor(found);
+    ctx.stop = Stop::BookLookup;
+    return nullptr;
+  }
+  fresh.found = found == KOReaderSyncClient::OK;
+  // Round-robin once full: a backlog rarely spans more books than the cache.
+  const size_t slot = ctx.bookCount < BOOK_CACHE ? ctx.bookCount++ : ctx.nextBook++ % BOOK_CACHE;
+  ctx.books[slot] = fresh;
+  return &ctx.books[slot];
 }
 
-// One journal record: sent (or turned down for good) leaves the outbox; a
-// book the download map doesn't know yet stays for a later sync.
-Visit uploadRecord(void* opaque, const ReadingSessionJournal::Record& record) {
+// Collects up to BATCH sendable sessions; a book the map doesn't know yet
+// stays for a later sync. Stops the pass once the batch is full.
+Visit collect(void* opaque, const Record& record) {
   auto& ctx = *static_cast<UploadContext*>(opaque);
-  char bookUuid[37] = {};
-  char format[StorytellerSync::DOWNLOAD_FORMAT_LEN] = {};
-  // The download map knows the book by its document hash once the reader has
-  // synced it; no title search here, since the journal keeps no title. Until
-  // then the session waits: a book from Storyteller gets its hash in the map
-  // at its first progress or clippings sync.
-  const auto found = StorytellerSync::findBook(record.document, std::string{}, std::string{}, bookUuid, format);
-  if (found == KOReaderSyncClient::BOOK_NOT_FOUND) {
+  if (ctx.queued >= BATCH) return Visit::Stop;
+  const Book* book = lookUp(ctx, record.document);
+  if (!book) return Visit::Stop;
+  if (!book->found) {
     LOG_INF(TAG, "Session %s: book %s is not in the Storyteller map yet, kept", record.id, record.document);
     return Visit::Keep;
   }
-  if (found != KOReaderSyncClient::OK) return stopWith(ctx, resultFor(found), Stop::BookLookup);
-
-  char sessionUuid[37];
-  char started[32];
-  char ended[32];
-  if (!formatSessionUuid(record.id, sessionUuid, sizeof(sessionUuid))) {
-    ++ctx.dropped;
-    return Visit::Sent;
-  }
-  StorytellerSync::formatTimestamp(static_cast<time_t>(record.startedAt), started, sizeof(started));
-  StorytellerSync::formatTimestamp(static_cast<time_t>(record.endedAt), ended, sizeof(ended));
+  Pending& pending = ctx.batch[ctx.queued++];
+  pending.record = record;
+  memcpy(pending.bookUuid, book->uuid, sizeof(pending.bookUuid));
   // Reading the read-aloud copy is still reading.
-  const char* sessionFormat = strcmp(format, "readaloud") == 0 ? "readaloud" : "ebook";
-  if (!sessionBody(ctx.body, BODY_CAPACITY, sessionUuid, bookUuid, sessionFormat, ctx.deviceId, started, ended,
-                   record.seconds, record.utcOffsetMinutes))
-    return stopWith(ctx, Result::InvalidResponse, Stop::Body);
+  pending.readaloud = strcmp(book->format, "readaloud") == 0;
+  return Visit::Keep;
+}
 
-  auto result = call("PUT", "/api/v3/stats/sessions", ctx.body, MAX_PUT_RESPONSE);
+bool fail(UploadContext& ctx, const Result result, const Stop why) {
+  ctx.result = result;
+  ctx.stop = why;
+  return false;
+}
+
+// Sends the collected batch and removes every session the server answered
+// for. A session it turned down is removed too: sending it again can't help.
+bool sendBatch(UploadContext& ctx, char* body, const char* deviceId) {
+  size_t length = static_cast<size_t>(snprintf(body, BODY_CAPACITY, "{\"sessions\":["));
+  for (size_t i = 0; i < ctx.queued; ++i) {
+    Pending& pending = ctx.batch[i];
+    const Record& record = pending.record;
+    if (!formatSessionUuid(record.id, pending.uuid, sizeof(pending.uuid)))
+      return fail(ctx, Result::InvalidResponse, Stop::Body);
+    char started[32];
+    char ended[32];
+    StorytellerSync::formatTimestamp(static_cast<time_t>(record.startedAt), started, sizeof(started));
+    StorytellerSync::formatTimestamp(static_cast<time_t>(record.endedAt), ended, sizeof(ended));
+    const char* format = pending.readaloud ? "readaloud" : "ebook";
+    if (i > 0) body[length++] = ',';
+    if (!sessionItem(body + length, BODY_CAPACITY - length - 3, pending.uuid, pending.bookUuid, format, deviceId,
+                     started, ended, record.seconds, record.utcOffsetMinutes))
+      return fail(ctx, Result::InvalidResponse, Stop::Body);
+    length += strlen(body + length);
+  }
+  body[length++] = ']';
+  body[length++] = '}';
+  body[length] = '\0';
+
+  ++ctx.requests;
+  auto result = call("PUT", "/api/v3/stats/sessions", body, MAX_PUT_RESPONSE);
   if (result != Result::Ok) {
     Storage.remove(RESPONSE_PATH);
     if (result == Result::Unsupported) support = Support::No;
-    return stopWith(ctx, result, Stop::Request);
+    return fail(ctx, result, Stop::Request);
   }
   JsonDocument filter;
+  filter["results"][0]["uuid"] = true;
   filter["results"][0]["status"] = true;
   filter["results"][0]["error"] = true;
   JsonDocument json;
   result = readResponse(json, filter);
-  if (result != Result::Ok) return stopWith(ctx, result, Stop::Answer);
-  const char* status = json["results"][0]["status"] | "";
-  if (strcmp(status, "created") == 0 || strcmp(status, "updated") == 0 || strcmp(status, "unchanged") == 0)
-    return Visit::Sent;
-  if (strcmp(status, "rejected") == 0) {
-    LOG_ERR(TAG, "Storyteller turned down session %s: %s", sessionUuid, json["results"][0]["error"] | "");
-    ++ctx.dropped;
-    return Visit::Sent;
+  if (result != Result::Ok) return fail(ctx, result, Stop::Answer);
+  if (!json["results"].is<JsonArrayConst>()) return fail(ctx, Result::InvalidResponse, Stop::Answer);
+  size_t answered = 0;
+  for (JsonObjectConst item : json["results"].as<JsonArrayConst>()) {
+    const char* uuid = item["uuid"] | "";
+    const char* status = item["status"] | "";
+    const bool accepted =
+        strcmp(status, "created") == 0 || strcmp(status, "updated") == 0 || strcmp(status, "unchanged") == 0;
+    const bool rejected = strcmp(status, "rejected") == 0;
+    if (!accepted && !rejected) continue;
+    for (size_t i = 0; i < ctx.queued; ++i) {
+      if (strcasecmp(ctx.batch[i].uuid, uuid) != 0) continue;
+      if (rejected) {
+        LOG_ERR(TAG, "Storyteller turned down session %s: %s", uuid, item["error"] | "");
+        ++ctx.dropped;
+      } else {
+        ++ctx.sent;
+      }
+      if (!ReadingSessionJournal::remove(ctx.batch[i].record.id))
+        return fail(ctx, Result::InvalidResponse, Stop::Remove);
+      ++answered;
+      break;
+    }
   }
-  return stopWith(ctx, Result::InvalidResponse, Stop::Status);
+  // Every session must come back answered; a short answer stops here and
+  // the rest go again next time (the server counts a resent session once).
+  if (answered != ctx.queued) return fail(ctx, Result::InvalidResponse, Stop::Status);
+  return true;
 }
 
 const char* stopWord(const Stop stop) {
@@ -199,6 +282,8 @@ const char* stopWord(const Stop stop) {
       return "answer";
     case Stop::Status:
       return "status";
+    case Stop::Remove:
+      return "remove";
     default:
       return "none";
   }
@@ -215,15 +300,15 @@ bool formatSessionUuid(const char* hex, char* out, const size_t capacity) {
   return true;
 }
 
-bool sessionBody(char* out, const size_t capacity, const char* sessionUuid, const char* bookUuid, const char* format,
+bool sessionItem(char* out, const size_t capacity, const char* sessionUuid, const char* bookUuid, const char* format,
                  const char* deviceId, const char* started, const char* ended, const uint32_t seconds,
                  const int16_t utcOffsetMinutes) {
   // Every value is fixed-format (hex ids, ISO times, a URL made by
   // deviceUrl), so none needs JSON escaping.
   const int n = snprintf(out, capacity,
-                         "{\"sessions\":[{\"uuid\":\"%s\",\"book\":\"%s\",\"kind\":\"read\",\"format\":\"%s\","
+                         "{\"uuid\":\"%s\",\"book\":\"%s\",\"kind\":\"read\",\"format\":\"%s\","
                          "\"device\":{\"id\":\"%s\",\"name\":\"CrossInk\"},\"started\":\"%s\",\"ended\":\"%s\","
-                         "\"seconds\":%lu,\"utcOffset\":%d}]}",
+                         "\"seconds\":%lu,\"utcOffset\":%d}",
                          sessionUuid, bookUuid, format, deviceId, started, ended, static_cast<unsigned long>(seconds),
                          static_cast<int>(utcOffsetMinutes));
   return n > 0 && static_cast<size_t>(n) < capacity;
@@ -233,33 +318,49 @@ Result upload() {
   StatsUploadClient::lastHttpCode = 0;
   auto result = checkSupport();
   if (result != Result::Ok) return result;
-  // Freed on return; see BODY_CAPACITY.
+  // Freed on return; see BATCH.
   auto body = makeUniqueNoThrow<char[]>(BODY_CAPACITY);
-  if (!body) {
-    LOG_ERR(TAG, "No memory for the session upload buffer");
+  auto batch = makeUniqueNoThrow<Pending[]>(BATCH);
+  auto context = makeUniqueNoThrow<UploadContext>();
+  if (!body || !batch || !context) {
+    LOG_ERR(TAG, "No memory for the session upload buffers");
     return Result::LowMemory;
   }
-  UploadContext context{};
-  context.body = body.get();
-  StorytellerSync::deviceUrl(context.deviceId, sizeof(context.deviceId));
+  UploadContext& ctx = *context;
+  ctx.batch = batch.get();
+  char deviceId[64];
+  StorytellerSync::deviceUrl(deviceId, sizeof(deviceId));
+
+  // Each pass collects up to BATCH sessions and sends them in one request;
+  // the next pass picks up where the removals left off.
   ReadingSessionJournal::PassSummary pass;
-  ReadingSessionJournal::visitPending(uploadRecord, &context, &pass);
+  uint32_t kept = 0;
+  for (;;) {
+    ctx.queued = 0;
+    ReadingSessionJournal::visitPending(collect, &ctx, &pass);
+    kept = pass.kept;
+    if (ctx.stop != Stop::None) break;
+    if (ctx.queued == 0) break;
+    const bool full = ctx.queued >= BATCH;
+    if (!sendBatch(ctx, body.get(), deviceId)) break;
+    // A pass that wasn't stopped by a full batch has seen every session.
+    if (!full) break;
+  }
   // Sessions the reader keeps for later (a book not in the map yet, a session
   // that ends after now because the clock was set back, a file it cannot
   // read) are not this sync's failure: everything that can go now went.
   // Only a stop or a storage error is.
-  result = context.result;
+  result = ctx.result;
   if (result == Result::Ok && (pass.removeFailed || pass.iterationFailed)) result = Result::InvalidResponse;
   char outcome[160];
   snprintf(outcome, sizeof(outcome),
-           "storyteller-sessions sent=%lu dropped=%lu kept=%lu future=%lu unreadable=%lu stop=%s%s%s",
-           static_cast<unsigned long>(pass.sent), static_cast<unsigned long>(context.dropped),
-           static_cast<unsigned long>(pass.kept), static_cast<unsigned long>(pass.future),
-           static_cast<unsigned long>(pass.unreadable), stopWord(context.stop),
-           pass.removeFailed ? " remove-failed" : "", pass.iterationFailed ? " folder-failed" : "");
+           "storyteller-sessions sent=%lu dropped=%lu kept=%lu future=%lu unreadable=%lu requests=%lu stop=%s%s",
+           static_cast<unsigned long>(ctx.sent), static_cast<unsigned long>(ctx.dropped),
+           static_cast<unsigned long>(kept), static_cast<unsigned long>(pass.future),
+           static_cast<unsigned long>(pass.unreadable), static_cast<unsigned long>(ctx.requests),
+           stopWord(ctx.stop), pass.iterationFailed ? " folder-failed" : "");
   LOG_INF(TAG, "%s", outcome);
   SyncLog::record("STATS", "/api/v3/stats/sessions", StatsUploadClient::lastHttpCode, outcome);
   return result;
 }
-
 }  // namespace StorytellerSessions

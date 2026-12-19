@@ -116,6 +116,21 @@ bool Session::accept(const char* bookPath, const ReadingStatsDateTime& end, cons
   return !allowCheckpoint || checkpointIfDue();
 }
 
+bool remove(const char* id) {
+  if (!id || !hexId(id)) return false;
+  const std::string directory = StatsStorage::localPath(DIRECTORY, true);
+  if (directory.empty()) return false;
+  char path[96];
+  pathFor(path, sizeof(path), directory, id);
+  SyncFiles::removeAll(path);
+  if (Storage.exists(path) || Storage.exists((std::string(path) + ".bak").c_str()) ||
+      Storage.exists((std::string(path) + ".tmp").c_str())) {
+    LOG_ERR("SessionStats", "Cannot remove acknowledged session");
+    return false;
+  }
+  return true;
+}
+
 bool uploadPending(const Upload upload, void* context) {
   struct Adapter {
     Upload upload;
