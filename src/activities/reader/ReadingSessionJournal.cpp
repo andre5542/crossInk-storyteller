@@ -130,18 +130,20 @@ bool uploadPending(const Upload upload, void* context) {
 }
 
 bool visitPending(const Visitor visitor, void* context, PassSummary* summary) {
-  PassSummary local;
-  PassSummary& pass = summary ? *summary : local;
-  pass = {};
+  PassSummary pass{};
+  const auto finish = [&](const bool result) {
+    if (summary) *summary = pass;
+    return result;
+  };
   const std::string directory = StatsStorage::localPath(DIRECTORY, true);
-  if (directory.empty()) return false;
-  if (!Storage.exists(directory.c_str())) return true;
+  if (directory.empty()) return finish(false);
+  if (!Storage.exists(directory.c_str())) return finish(true);
   FsFile dir = Storage.open(directory.c_str());
   if (!dir || !dir.isDirectory()) {
     dir.close();
     LOG_ERR("SessionStats", "Cannot open reading session outbox");
     pass.iterationFailed = true;
-    return false;
+    return finish(false);
   }
   bool ok = true;
   // Drain the queue one record at a time; a backlog is not an upload failure.
@@ -212,6 +214,6 @@ bool visitPending(const Visitor visitor, void* context, PassSummary* summary) {
     ok = false;
   }
   dir.close();
-  return ok;
+  return finish(ok);
 }
 }  // namespace ReadingSessionJournal
