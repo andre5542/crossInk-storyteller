@@ -8,7 +8,6 @@
 #include <Memory.h>
 #include <StorytellerSync.h>
 #include <SyncLog.h>
-
 #include <strings.h>
 
 #include <cstdio>
@@ -357,8 +356,8 @@ Result upload() {
            "storyteller-sessions sent=%lu dropped=%lu kept=%lu future=%lu unreadable=%lu requests=%lu stop=%s%s",
            static_cast<unsigned long>(ctx.sent), static_cast<unsigned long>(ctx.dropped),
            static_cast<unsigned long>(kept), static_cast<unsigned long>(pass.future),
-           static_cast<unsigned long>(pass.unreadable), static_cast<unsigned long>(ctx.requests),
-           stopWord(ctx.stop), pass.iterationFailed ? " folder-failed" : "");
+           static_cast<unsigned long>(pass.unreadable), static_cast<unsigned long>(ctx.requests), stopWord(ctx.stop),
+           pass.iterationFailed ? " folder-failed" : "");
   LOG_INF(TAG, "%s", outcome);
   SyncLog::record("STATS", "/api/v3/stats/sessions", StatsUploadClient::lastHttpCode, outcome);
   return result;
