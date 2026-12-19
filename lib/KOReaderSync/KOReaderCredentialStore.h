@@ -179,6 +179,10 @@ class KOReaderCredentialStore : public PersistableStore<KOReaderCredentialStore>
   // Clippings sync: Storyteller servers take clippings through their own
   // annotation API (StorytellerClippings), so they never read as unsupported.
   bool clippingsUnsupported() const;
+  // Stats sync: Storyteller servers take reading sessions through their own
+  // stats API (StorytellerSessions), so they never read as unsupported here;
+  // an older Storyteller server answers "unsupported" during the sync itself.
+  bool statsUnsupported() const;
   // True once the server is known to take clippings (always for Storyteller;
   // an older Storyteller server answers "unsupported" during the sync itself).
   bool clippingsServerReady() const;
