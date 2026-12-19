@@ -16,6 +16,28 @@ struct Record {
 };
 using Upload = bool (*)(void*, const Record&);
 bool uploadPending(Upload upload, void* context);
+
+// What a visitor did with one record: sent (remove it), keep it for a later
+// pass and go on, or stop the pass here (the record stays).
+enum class Visit : uint8_t { Sent, Keep, Stop };
+using Visitor = Visit (*)(void*, const Record&);
+// Why a pass left records behind, for callers that report it.
+struct PassSummary {
+  uint32_t sent = 0;
+  uint32_t kept = 0;
+  uint32_t unreadable = 0;  // retained: the record cannot be read
+  uint32_t future = 0;      // retained: it ends after now (the clock was corrected)
+  bool stopped = false;
+  bool removeFailed = false;
+  bool iterationFailed = false;
+};
+// uploadPending with a three-way answer per record. Returns uploadPending's
+// result: false when anything was retained, the pass stopped or storage failed.
+bool visitPending(Visitor visitor, void* context, PassSummary* summary = nullptr);
+// Removes one record (and any interrupted-write copies) after the server
+// acknowledged it outside a visit, for callers that send records in batches.
+// True when nothing of it is left.
+bool remove(const char* id);
 bool save(const Record& record);
 
 class Session {

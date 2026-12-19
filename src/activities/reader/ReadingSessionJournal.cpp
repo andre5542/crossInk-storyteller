@@ -116,15 +116,49 @@ bool Session::accept(const char* bookPath, const ReadingStatsDateTime& end, cons
   return !allowCheckpoint || checkpointIfDue();
 }
 
-bool uploadPending(const Upload upload, void* context) {
+bool remove(const char* id) {
+  if (!id || !hexId(id)) return false;
   const std::string directory = StatsStorage::localPath(DIRECTORY, true);
   if (directory.empty()) return false;
-  if (!Storage.exists(directory.c_str())) return true;
+  char path[96];
+  pathFor(path, sizeof(path), directory, id);
+  SyncFiles::removeAll(path);
+  if (Storage.exists(path) || Storage.exists((std::string(path) + ".bak").c_str()) ||
+      Storage.exists((std::string(path) + ".tmp").c_str())) {
+    LOG_ERR("SessionStats", "Cannot remove acknowledged session");
+    return false;
+  }
+  return true;
+}
+
+bool uploadPending(const Upload upload, void* context) {
+  struct Adapter {
+    Upload upload;
+    void* context;
+  } adapter{upload, context};
+  return visitPending(
+      [](void* opaque, const Record& record) {
+        auto& a = *static_cast<Adapter*>(opaque);
+        return a.upload(a.context, record) ? Visit::Sent : Visit::Stop;
+      },
+      &adapter);
+}
+
+bool visitPending(const Visitor visitor, void* context, PassSummary* summary) {
+  PassSummary pass{};
+  const auto finish = [&](const bool result) {
+    if (summary) *summary = pass;
+    return result;
+  };
+  const std::string directory = StatsStorage::localPath(DIRECTORY, true);
+  if (directory.empty()) return finish(false);
+  if (!Storage.exists(directory.c_str())) return finish(true);
   FsFile dir = Storage.open(directory.c_str());
   if (!dir || !dir.isDirectory()) {
     dir.close();
     LOG_ERR("SessionStats", "Cannot open reading session outbox");
-    return false;
+    pass.iterationFailed = true;
+    return finish(false);
   }
   bool ok = true;
   // Drain the queue one record at a time; a backlog is not an upload failure.
@@ -156,6 +190,7 @@ bool uploadPending(const Upload upload, void* context) {
     }
     if (!loaded) {
       LOG_ERR("SessionStats", "Retaining unreadable session %s", name);
+      ++pass.unreadable;
       ok = false;
       continue;
     }
@@ -164,24 +199,36 @@ bool uploadPending(const Upload upload, void* context) {
       const uint64_t utcNow = localSeconds(now) - int64_t(int(SETTINGS.clockUtcOffsetQ) - 48) * 900;
       if (record.endedAt > utcNow + 300) {
         LOG_ERR("SessionStats", "Retaining future-dated session after clock correction");
+        ++pass.future;
         ok = false;
         continue;
       }
     }
-    if (!upload(context, record)) {
+    const Visit visit = visitor(context, record);
+    if (visit == Visit::Stop) {
+      pass.stopped = true;
       ok = false;
       break;
+    }
+    if (visit == Visit::Keep) {
+      ++pass.kept;
+      continue;
     }
     SyncFiles::removeAll(path);
     if (Storage.exists(path) || Storage.exists((std::string(path) + ".bak").c_str()) ||
         Storage.exists((std::string(path) + ".tmp").c_str())) {
       LOG_ERR("SessionStats", "Cannot remove acknowledged session");
+      pass.removeFailed = true;
       ok = false;
       break;
     }
+    ++pass.sent;
   }
-  ok = ok && !FsHelpers::directoryIterationFailed(dir);
+  if (FsHelpers::directoryIterationFailed(dir)) {
+    pass.iterationFailed = true;
+    ok = false;
+  }
   dir.close();
-  return ok;
+  return finish(ok);
 }
 }  // namespace ReadingSessionJournal

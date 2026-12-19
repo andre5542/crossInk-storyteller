@@ -15,7 +15,7 @@ const char* safeRoute(const char* endpoint) {
   for (const char* route :
        {"/api/v1/stats/counters/global", "/api/v1/stats/counters/books", "/api/v1/stats/global", "/api/v1/stats/books",
         "/api/v1/stats/summary", "/api/v1/stats/sessions", "/api/v1/stats/streak", "/api/v1/progress/changes",
-        "/api/v1/progress/batch", "/users/auth", "/users/create"}) {
+        "/api/v1/progress/batch", "/users/auth", "/users/create", "/api/v3/stats/sessions"}) {
     const size_t length = strlen(route);
     if (strncmp(endpoint, route, length) == 0 && (endpoint[length] == '\0' || endpoint[length] == '?')) return route;
   }
