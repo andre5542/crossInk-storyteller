@@ -112,6 +112,12 @@ pio check -e default --fail-on-defect low --fail-on-defect medium --fail-on-defe
 pio run -e default -j1
 ```
 
+## This Storyteller fork
+
+- Simulator on Linux with a recent GCC: CI sets `PLATFORMIO_BUILD_FLAGS="-Wno-narrowing -D__LINUX__ -std=gnu17"` before `pio run -e simulator`. The simulator runs with the X3/X4's memory by default; see [simulator device limits](../simulator-device-limits.md).
+- Native tests: `cmake -S test -B build-tests && cmake --build build-tests -j && ctest --test-dir build-tests`. CI runs them all except the few listed in `.github/workflows/ci.yml`.
+- Regression suite: `python3 tools/regression/run.py` drives the simulator through the release-gate flows. It runs on every pull request, and no release is published unless it passes; see [tools/regression](../../tools/regression/README.md).
+
 ## What to read next
 
 - [Architecture Overview](./architecture.md)

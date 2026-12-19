@@ -8,7 +8,7 @@ a GitHub *pre-release* titled `Nightly <version>`, tagged `v<version>.<run>`
 
 ## On the reader
 
-`Settings > System > Advanced` (with `Online Updates` on) has **Update Channel**:
+`Settings > System > Advanced` has **Online Updates** (on by default) and **Update Channel**. The Picco has no online updates.
 
 | Channel | What `Check for Updates` offers |
 | --- | --- |

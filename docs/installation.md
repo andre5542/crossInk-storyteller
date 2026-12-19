@@ -21,6 +21,15 @@ You can add menu languages and hyphenation packs without erasing your reader.
 Some devices keep installed packs on the SD card, so keep that card in the
 reader. See [Languages](./languages.md) for setup and recovery.
 
+## Installing this Storyteller fork
+
+Inky (below) installs official CrossInk, not this fork. This fork's firmware is on its [releases page](https://github.com/andre5542/crossInk-storyteller/releases), for the X3/X4 and the X4 Classic only:
+
+- On a reader that already runs CrossInk, copy `firmware-x3-x4.bin` or `firmware-x4-classic.bin` to the SD card and use **SD Card Firmware Update** below.
+- Otherwise, flash the release's `*-full-flash.bin` over USB with `esptool.py --chip esp32c3 write_flash 0x0 <file>` (`esp32s3` for the X4 Classic). The `README.txt` in each release's zip says which file is for what.
+
+After that, **Check for Updates** keeps the reader on this fork.
+
 ## Web Installation via USB
 
 #### For new installs and updates.
@@ -54,7 +63,7 @@ The reader returns to the Home screen once the drive is ejected or the cable is 
 3. On the reader, go to **Settings > System > SD Card Firmware Update**, choose the `.bin` file, and confirm the update.
 4. Do not turn the reader off until the update finishes.
 
-If your reader already runs CrossInk, **Settings > System > Check for Updates** can also check for the latest version and install it over Wi-Fi. In this Storyteller build it installs this fork's releases, not official CrossInk. The entry shows by default; **Settings > System > Advanced > Online Updates** turns it off and hides it.
+If your reader already runs CrossInk, **Settings > System > Check for Updates** can also check for the latest version and install it over Wi-Fi. In this Storyteller build it installs this fork's releases, not official CrossInk. The entry shows by default; **Settings > System > Advanced > Online Updates** turns it off and hides it. It offers the Stable release unless **Settings > System > Advanced > Update Channel** is set to Nightly; see [Release channels](./release-channels.md).
 
 ## USB Locked Devices
 
