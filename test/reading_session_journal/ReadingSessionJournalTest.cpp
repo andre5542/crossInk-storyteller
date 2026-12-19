@@ -308,3 +308,64 @@ TEST_F(Journal, ExplicitFlushBypassesDeferralBeforeFiveMinutes) {
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].seconds, 20u);
 }
+
+static Visit keepAll(void* ptr, const Record& r) {
+  static_cast<std::vector<Record>*>(ptr)->push_back(r);
+  return Visit::Keep;
+}
+
+TEST_F(Journal, VisitKeepLeavesTheRecordForALaterPass) {
+  ASSERT_TRUE(save(savedRecord(1)));
+  ASSERT_TRUE(save(savedRecord(2)));
+  std::vector<Record> rows;
+  PassSummary pass;
+  EXPECT_TRUE(visitPending(keepAll, &rows, &pass));
+  EXPECT_EQ(rows.size(), 2u);
+  EXPECT_EQ(pass.kept, 2u);
+  EXPECT_EQ(pass.sent, 0u);
+  std::vector<Record> again;
+  ASSERT_TRUE(uploadPending(collect, &again));
+  EXPECT_EQ(again.size(), 2u);
+}
+
+// On a real X3 a session can end after "now" once sync corrects the clock.
+// uploadPending then reports the pass as incomplete, which the Storyteller
+// sync showed as "Invalid sync data (HTTP 200)" even though every other
+// session went. The summary says why, so a caller can tell this apart from
+// a failed upload.
+TEST_F(Journal, SummaryNamesAFutureDatedSessionApartFromAFailure) {
+  Record future = savedRecord(1);
+  future.startedAt = 4070952000ULL;
+  future.endedAt = future.startedAt + 60;
+  ASSERT_TRUE(save(future));
+  Session current;
+  current.start(dt(), 48);
+  ASSERT_TRUE(current.accept("/book.epub", dt(12, 1), 48, 60));
+  ASSERT_TRUE(current.checkpoint());
+  std::vector<Record> rows;
+  PassSummary pass;
+  EXPECT_FALSE(visitPending(
+      [](void* ptr, const Record& r) {
+        static_cast<std::vector<Record>*>(ptr)->push_back(r);
+        return Visit::Sent;
+      },
+      &rows, &pass));
+  EXPECT_EQ(rows.size(), 1u);
+  EXPECT_EQ(pass.sent, 1u);
+  EXPECT_EQ(pass.future, 1u);
+  EXPECT_EQ(pass.unreadable, 0u);
+  EXPECT_FALSE(pass.stopped);
+  EXPECT_FALSE(pass.removeFailed);
+  EXPECT_FALSE(pass.iterationFailed);
+}
+
+TEST_F(Journal, VisitStopKeepsTheRecordAndSaysSo) {
+  ASSERT_TRUE(save(savedRecord(1)));
+  PassSummary pass;
+  EXPECT_FALSE(visitPending([](void*, const Record&) { return Visit::Stop; }, nullptr, &pass));
+  EXPECT_TRUE(pass.stopped);
+  EXPECT_EQ(pass.sent, 0u);
+  std::vector<Record> rows;
+  ASSERT_TRUE(uploadPending(collect, &rows));
+  EXPECT_EQ(rows.size(), 1u);
+}
